@@ -64,3 +64,32 @@ style.
 - Keep unrelated cleanup out of the pull request.
 - Do not commit generated build artifacts, downloaded source archives, or local
   package build directories.
+
+## Publishing a release
+
+Update `Cargo.toml` and `Cargo.lock` in the same PR as
+[`release-notes/<tag>.md`](release-notes/). Use `v` followed by the exact
+package version, for example `v0.4.0.md` or `v0.4.0-beta.1.md`.
+
+Use plain English, explain upgrade steps, and credit contributors beside the
+change with `@username` and a link. Reports, testing and suggestions can count
+without a merged PR. Verify claims before tagging and leave downloads in Assets.
+
+The [notes check](.github/workflows/check-release-notes.yml) runs on version
+and notes PRs and again on the tag. Use a nonempty file under 10,000 characters,
+replace all template placeholders, and finish with a full changelog link ending
+in `...<tag>` (or `/commits/<tag>` for the first release). Missing or invalid
+notes block publication. The title is the exact tag; there is no generated
+fallback.
+
+After the checks pass and the PR merges into `master`, tag the reviewed
+commit and push that tag. The [publisher](.github/workflows/release.yml)
+requires both musl builds and the validated notes from that commit. Only the
+two binaries are attached to the release. A tag with a prerelease suffix is
+marked as a prerelease, never Latest.
+
+To correct a published description, edit its existing file in a PR. On
+`master`, the [sync workflow](.github/workflows/release-notes.yml) updates only
+the matching release body. Adding, renaming or removing a file does not change
+a release. If someone edited the text on GitHub, first merge the live text
+unchanged, then merge your correction separately. Do not retag or rebuild.
