@@ -180,9 +180,10 @@ version_template = "{base}.r{rev}.g{sha10}"
 base_version = "0.13.0"
 ```
 
-This repository includes a tag-based release workflow that builds
-`aur-updater-x86_64-unknown-linux-musl` and uploads it as a GitHub Release
-asset.
+The [release workflow](.github/workflows/release.yml) publishes Linux musl
+binaries for x86-64 and ARM64 with [reviewed release notes](release-notes/).
+See [Publishing a release](CONTRIBUTING.md#publishing-a-release) for the
+version, tag and correction process.
 
 ## Contributing
 
