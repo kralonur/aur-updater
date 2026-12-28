@@ -36,6 +36,15 @@ pacman -Syu --noconfirm --needed base-devel git pacman-contrib npm
 `GITHUB_TOKEN` env variable is optional. When set, it is used only for `github_release`
 requests to raise GitHub API rate limits.
 
+## Update safety
+
+- If writing the package or running `updpkgsums` or `makepkg` fails, the
+  updater restores that package's `PKGBUILD` and `.SRCINFO`. Earlier
+  successful updates remain in place. If restoration fails, the error tells
+  you where to find the remaining backups.
+- These files must be regular files, not symlinks. A missing `.SRCINFO` is
+  fine. Rollback doesn't cover downloads, other files, or process termination.
+
 ## Local Users
 
 Use this flow when an AUR package is stale and you want to build a newer version

@@ -41,6 +41,21 @@ pub enum Error {
     #[error("PKGBUILD does not exist: {path}")]
     MissingPkgbuildFile { path: PathBuf },
 
+    #[error("failed to back up package files in {dir}")]
+    Backup {
+        dir: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("rollback failed: {error}; remaining backups kept in {backup}")]
+    Rollback {
+        backup: PathBuf,
+        error: io::Error,
+        #[source]
+        source: Box<Error>,
+    },
+
     #[error("failed to write changed packages to {path}")]
     WriteChangedPackages {
         path: PathBuf,
@@ -195,8 +210,11 @@ fn update_package(
             "[{}] updating PKGBUILD from {} to {}",
             package.name, old_version, new_version
         );
-        Pkgbuild::write(&pkgbuild_path, &updated)?;
-        arch::regenerate(package_dir)?;
+        with_rollback(package_dir, || {
+            Pkgbuild::write(&pkgbuild_path, &updated)?;
+            arch::regenerate(package_dir)?;
+            Ok(())
+        })?;
     }
 
     Ok(PackageOutcome {
@@ -205,6 +223,58 @@ fn update_package(
         new_version,
         changed: true,
     })
+}
+
+fn backup_files(dir: &Path) -> io::Result<(tempfile::TempDir, bool)> {
+    // Keep copies on the same filesystem so restoration only needs a rename.
+    let backup = tempfile::tempdir_in(dir)?;
+    for name in ["PKGBUILD", ".SRCINFO"] {
+        let path = dir.join(name);
+        let metadata = match path.symlink_metadata() {
+            Err(e) if name == ".SRCINFO" && e.kind() == io::ErrorKind::NotFound => {
+                return Ok((backup, false));
+            }
+            result => result?,
+        };
+        if !metadata.is_file() {
+            return Err(io::Error::other(format!(
+                "{} is not a regular file",
+                path.display()
+            )));
+        }
+        fs::copy(path, backup.path().join(name))?;
+    }
+    Ok((backup, true))
+}
+
+fn with_rollback(dir: &Path, update: impl FnOnce() -> Result<()>) -> Result<()> {
+    let (backup, had_srcinfo) = backup_files(dir).map_err(|source| Error::Backup {
+        dir: dir.to_owned(),
+        source,
+    })?;
+    let Err(source) = update() else {
+        return Ok(());
+    };
+
+    // Attempt both restorations even if one fails.
+    let pkgbuild = fs::rename(backup.path().join("PKGBUILD"), dir.join("PKGBUILD"));
+    let srcinfo = dir.join(".SRCINFO");
+    let metadata = if had_srcinfo {
+        fs::rename(backup.path().join(".SRCINFO"), srcinfo)
+    } else {
+        match fs::remove_file(srcinfo) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    };
+    if let Err(error) = pkgbuild.and(metadata) {
+        return Err(Error::Rollback {
+            backup: backup.keep(),
+            error,
+            source: Box::new(source),
+        });
+    }
+    Err(source)
 }
 
 fn print_summary(outcomes: &[PackageOutcome], dry_run: bool) {
