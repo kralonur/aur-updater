@@ -38,6 +38,9 @@ requests to raise GitHub API rate limits.
 
 ## Update safety
 
+- Only strictly newer versions are applied. The updater uses Arch's `vercmp`
+  (from `pacman`), warns about downgrades, and skips equivalent versions
+  without resetting `pkgrel`. Skipped packages are omitted from the report.
 - If writing the package or running `updpkgsums` or `makepkg` fails, the
   updater restores that package's `PKGBUILD` and `.SRCINFO`. Earlier
   successful updates remain in place. If restoration fails, the error tells

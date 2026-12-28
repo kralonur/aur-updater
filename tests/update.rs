@@ -67,6 +67,16 @@ reset_pkgrel = true
                 .success()
         );
     }
+    tool(
+        dir,
+        "vercmp",
+        r#"case "$1 $2" in
+    '1.10 1.9') echo 1 ;;
+    '1.8 1.9') echo -1 ;;
+    '1.09 1.9') echo 0 ;;
+    *) exit 2 ;;
+esac"#,
+    );
     tool(dir, "updpkgsums", "echo checksums >> PKGBUILD");
     tool(dir, "makepkg", "echo 'new metadata'");
     tmp
@@ -153,4 +163,43 @@ fn failed_rollback_preserves_backups_and_reports_both_errors() {
         .unwrap();
     assert!(stderr.contains(backup.file_name().unwrap().to_str().unwrap()));
     assert_eq!(read(&backup, ".SRCINFO"), "old metadata\n");
+}
+
+#[test]
+fn lower_and_equivalent_versions_are_not_planned_or_applied() {
+    for version in ["1.8", "1.09"] {
+        let tmp = fixture(version);
+        let dir = tmp.path();
+        for dry_run in [true, false] {
+            assert!(update(dir, dry_run).status.success());
+            assert_eq!(read(dir, "changes.tsv"), "");
+            assert_eq!(read(dir, "demo/PKGBUILD"), ORIGINAL);
+        }
+    }
+}
+
+#[test]
+fn invalid_upstream_version_fails_before_comparison_or_changes() {
+    let tmp = fixture("release/2.0");
+    let dir = tmp.path();
+    for dry_run in [true, false] {
+        let result = update(dir, dry_run);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("invalid pkgver"));
+        assert_eq!(read(dir, "demo/PKGBUILD"), ORIGINAL);
+        assert!(!dir.join("changes.tsv").exists());
+    }
+}
+
+#[test]
+fn failed_or_invalid_vercmp_cannot_trigger_an_update() {
+    let tmp = fixture("1.10");
+    let dir = tmp.path();
+    for script in ["echo 1; exit 1", "echo unexpected"] {
+        tool(dir, "vercmp", script);
+        let result = update(dir, false);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("vercmp"));
+        assert_eq!(read(dir, "demo/PKGBUILD"), ORIGINAL);
+    }
 }

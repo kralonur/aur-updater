@@ -1,4 +1,5 @@
 use std::{
+    cmp::Ordering,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -185,9 +186,21 @@ fn update_package(
     validate_pkgver(&new_version)?;
     let pkgbuild = Pkgbuild::read(&pkgbuild_path)?;
     let old_version = pkgbuild.pkgver().to_owned();
+    let ordering = if new_version == old_version {
+        Ordering::Equal
+    } else {
+        arch::compare_versions(&new_version, &old_version)?
+    };
 
-    if old_version == new_version {
-        info!("[{}] already up to date ({old_version})", package.name);
+    if ordering != Ordering::Greater {
+        if ordering == Ordering::Less {
+            warn!(
+                "[{}] skipping downgrade from {old_version} to {new_version}",
+                package.name
+            );
+        } else {
+            info!("[{}] already up to date ({old_version})", package.name);
+        }
         return Ok(PackageOutcome {
             name: package.name.clone(),
             old_version,
