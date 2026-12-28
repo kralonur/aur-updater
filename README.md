@@ -91,11 +91,11 @@ For each newer version, the updater takes one of these paths:
 ```mermaid
 flowchart TD
     mode{"Dry run?"}
-    mode -->|Yes| plan["Show plan"]
     mode -->|No| backup["Back up files"]
+    mode -->|Yes| plan["Show plan"]
     backup --> edit["Update files"]
-    edit -->|Success| keep["Keep edits"]
     edit -->|Error| restore["Try rollback"]
+    edit -->|Success| keep["Keep edits"]
 ```
 
 Before editing, the updater backs up `PKGBUILD` and any existing `.SRCINFO`.
