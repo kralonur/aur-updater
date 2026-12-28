@@ -1,7 +1,9 @@
 use std::{
     cmp::Ordering,
+    collections::VecDeque,
     fs, io,
     path::{Path, PathBuf},
+    thread,
 };
 
 use thiserror::Error;
@@ -118,7 +120,7 @@ pub fn run(options: RunOptions) -> Result<UpdateSummary> {
 
 pub(crate) fn run_with_error_handler(
     options: RunOptions,
-    mut on_package_error: impl FnMut(Error) -> Result<()>,
+    on_package_error: impl FnMut(Error) -> Result<()>,
 ) -> Result<UpdateSummary> {
     let config = Config::from_path(&options.config_path)?;
 
@@ -128,18 +130,12 @@ pub(crate) fn run_with_error_handler(
 
     let packages = selected_packages(&config, options.package_filter.as_deref())?;
     let source_client = SourceClient::new()?;
-    let mut outcomes = Vec::new();
-    let mut failed = 0;
-
-    for package in packages {
-        match update_package(package, &source_client, options.dry_run) {
-            Ok(outcome) => outcomes.push(outcome),
-            Err(source) => {
-                on_package_error(Error::package_update(&package.name, source))?;
-                failed += 1;
-            }
-        }
-    }
+    let (outcomes, failed) = update_packages(
+        packages,
+        options.dry_run,
+        |package| check_version(package, &source_client),
+        on_package_error,
+    )?;
 
     let summary = UpdateSummary::from_outcomes(&outcomes);
     if failed == 0 || !summary.changed_packages.is_empty() {
@@ -183,11 +179,40 @@ fn selected_packages<'a>(
     Ok(packages)
 }
 
-fn update_package(
-    package: &PackageConfig,
-    source_client: &SourceClient,
+fn update_packages(
+    packages: Vec<&PackageConfig>,
     dry_run: bool,
-) -> Result<PackageOutcome> {
+    check: impl Fn(&PackageConfig) -> Result<String> + Sync,
+    mut on_package_error: impl FnMut(Error) -> Result<()>,
+) -> Result<(Vec<PackageOutcome>, usize)> {
+    const MAX_CHECKS: usize = 4;
+    thread::scope(|scope| {
+        let mut checks = packages.into_iter().map(|package| {
+            let job = scope.spawn(|| check(package));
+            (package, job)
+        });
+        // Start a bounded window of lookups, then consume it in config order.
+        let mut pending: VecDeque<_> = checks.by_ref().take(MAX_CHECKS).collect();
+        let mut outcomes = Vec::new();
+        let mut failed = 0;
+        while let Some((package, job)) = pending.pop_front() {
+            let version = job.join().expect("upstream version check panicked");
+            match version.and_then(|version| update_package(package, version, dry_run)) {
+                Ok(outcome) => outcomes.push(outcome),
+                Err(source) => {
+                    on_package_error(Error::package_update(&package.name, source))?;
+                    failed += 1;
+                }
+            }
+            if let Some(next) = checks.next() {
+                pending.push_back(next);
+            }
+        }
+        Ok((outcomes, failed))
+    })
+}
+
+fn check_version(package: &PackageConfig, source_client: &SourceClient) -> Result<String> {
     let package_dir = Path::new(&package.path);
     if !package_dir.is_dir() {
         return Err(Error::MissingPackageDir {
@@ -204,6 +229,16 @@ fn update_package(
 
     let new_version = source_client.latest_version(package)?;
     validate_pkgver(&new_version)?;
+    Ok(new_version)
+}
+
+fn update_package(
+    package: &PackageConfig,
+    new_version: String,
+    dry_run: bool,
+) -> Result<PackageOutcome> {
+    let package_dir = Path::new(&package.path);
+    let pkgbuild_path = package_dir.join("PKGBUILD");
     let pkgbuild = Pkgbuild::read(&pkgbuild_path)?;
     let old_version = pkgbuild.pkgver().to_owned();
     let ordering = if new_version == old_version {
@@ -368,9 +403,59 @@ impl UpdateSummary {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, fs};
+    use std::{
+        env, fs,
+        sync::{Mutex, mpsc},
+        time::Duration,
+    };
 
     use super::*;
+
+    #[test]
+    fn overlaps_four_checks_but_stops_scheduling_on_first_error() {
+        let first: PackageConfig = toml::from_str(
+            r#"
+            name = "first"
+            path = "first"
+            source = "npm"
+            npm_package = "demo"
+            "#,
+        )
+        .unwrap();
+        let later = PackageConfig {
+            name: "later".into(),
+            ..first.clone()
+        };
+        let packages = vec![&first, &later, &later, &later, &later, &later];
+        let (started, events) = mpsc::channel();
+        let events = Mutex::new(events);
+
+        let result = update_packages(
+            packages,
+            true,
+            |package| {
+                if package.name == "first" {
+                    // The first check cannot finish until the other three have started.
+                    for _ in 0..3 {
+                        events
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                    }
+                } else {
+                    started.send(()).unwrap();
+                }
+                Err(Error::MissingPackageDir {
+                    path: package.path.clone().into(),
+                })
+            },
+            Err,
+        );
+
+        assert!(matches!(result, Err(Error::PackageUpdate { package, .. }) if package == "first"));
+        assert!(events.into_inner().unwrap().try_recv().is_err());
+    }
 
     #[test]
     fn writes_changed_packages_with_new_versions() {

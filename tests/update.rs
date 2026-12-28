@@ -122,6 +122,20 @@ fn update(dir: &Path, dry_run: bool) -> Output {
 }
 
 #[test]
+fn keep_going_reports_packages_in_config_order_across_more_than_four_checks() {
+    let tmp = with_other_packages(&["zeta", "broken", "beta", "epsilon", "alpha"]);
+    let dir = tmp.path();
+    fs::remove_file(dir.join("broken/PKGBUILD")).unwrap();
+    let result = update_command(dir).arg("--keep-going").output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("[broken] update failed"));
+    assert_eq!(
+        read(dir, "changes.tsv"),
+        "demo\t1.10\nzeta\t1.10\nbeta\t1.10\nepsilon\t1.10\nalpha\t1.10\n"
+    );
+}
+
+#[test]
 fn only_keep_going_continues_after_a_failed_update() {
     let tmp = with_other_packages(&["next"]);
     let dir = tmp.path();

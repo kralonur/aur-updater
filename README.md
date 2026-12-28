@@ -41,7 +41,11 @@ of planned updates (one package name and new version per line, tab-separated).
 `GITHUB_TOKEN` env variable is optional. When set, it is used only for `github_release`
 requests to raise GitHub API rate limits.
 
+The updater checks up to four upstream versions at once, including during dry
+runs. It still edits packages one at a time and reports changes in config order.
+
 By default, the first package error stops the run before the report is written.
+Checks already in progress finish, but no later package is edited.
 With `--keep-going`, the updater prints each package error to stderr, tries the
 remaining selected packages, then exits nonzero if any failed. The report lists
 only successful changes (or planned changes with `--dry-run`) and is empty if
