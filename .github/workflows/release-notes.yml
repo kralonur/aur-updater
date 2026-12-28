@@ -5,8 +5,15 @@ on:
     branches: [master]
     paths: ['release-notes/*.md']
 
+permissions:
+  contents: read
+
 jobs:
+  validate:
+    uses: ./.github/workflows/check-release-notes.yml
+
   sync:
+    needs: validate
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -34,7 +41,7 @@ jobs:
           # Imports, removals and renames must not change a release.
           before = os.environ["BEFORE"]
           paths = output("git", "diff", "--no-renames", "--diff-filter=M", "--name-only",
-                         "-z", before, "HEAD", "--", "release-notes/").split("\0")
+                         "-z", before, "HEAD", "--", ":(glob)release-notes/*.md").split("\0")
           if not any(paths):
               sys.exit(0)
 
@@ -49,9 +56,6 @@ jobs:
                       continue
 
                   body = output("git", "show", f"HEAD:{path}").rstrip("\n")
-                  if not body.strip() or len(body) >= 10_000:
-                      errors.append(f"{tag}: expected 1 to 9,999 characters of release notes")
-                      continue
                   live = (release["body"] or "").replace("\r\n", "\n").rstrip("\n")
                   if live == body:
                       continue
