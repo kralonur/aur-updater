@@ -143,7 +143,9 @@ Minimal workflow step:
 
 Supported sources:
 
-- `github_release`: latest non-draft, non-prerelease GitHub release
+- `github_release`: first matching release in GitHub's list, skipping drafts,
+  prereleases, and tags containing any `exclude_tags` substring. The updater
+  requests additional pages only until it finds a match or runs out of releases.
 - `npm`: npm registry `/latest`
 - `git`: clone a branch and compute a VCS-style version
 
