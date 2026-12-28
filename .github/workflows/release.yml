@@ -9,6 +9,9 @@ permissions:
   contents: read
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
   notes:
     uses: ./.github/workflows/check-release-notes.yml
 
@@ -57,7 +60,7 @@ jobs:
           path: aur-updater-${{ matrix.target }}
 
   release:
-    needs: [notes, build]
+    needs: [checks, notes, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
