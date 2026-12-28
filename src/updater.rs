@@ -9,7 +9,7 @@ use tracing::{info, warn};
 use crate::{
     arch,
     config::{Config, PackageConfig},
-    pkgbuild::Pkgbuild,
+    pkgbuild::{Pkgbuild, validate_pkgver},
     sources::SourceClient,
 };
 
@@ -166,9 +166,10 @@ fn update_package(
         });
     }
 
+    let new_version = source_client.latest_version(package)?;
+    validate_pkgver(&new_version)?;
     let pkgbuild = Pkgbuild::read(&pkgbuild_path)?;
     let old_version = pkgbuild.pkgver().to_owned();
-    let new_version = source_client.latest_version(package)?;
 
     if old_version == new_version {
         info!("[{}] already up to date ({old_version})", package.name);
@@ -180,6 +181,7 @@ fn update_package(
         });
     }
 
+    let updated = pkgbuild.with_version(&new_version, package.reset_pkgrel)?;
     if dry_run {
         info!(
             "[{}] would update PKGBUILD from {} to {}",
@@ -193,7 +195,7 @@ fn update_package(
             "[{}] updating PKGBUILD from {} to {}",
             package.name, old_version, new_version
         );
-        Pkgbuild::write_updated(&pkgbuild_path, &new_version, package.reset_pkgrel)?;
+        Pkgbuild::write(&pkgbuild_path, &updated)?;
         arch::regenerate(package_dir)?;
     }
 

@@ -153,7 +153,10 @@ reset_pkgrel = true
 ```
 
 Version normalization strips configured prefixes and replaces `-` with `_` for
-Arch `pkgver` compatibility.
+Arch `pkgver` compatibility. Both the resulting version and the existing
+`pkgver` must be nonempty literals containing only ASCII letters, digits,
+`.`, `_` or `+`. Simple single or double quotes around the existing value
+are supported. The updater doesn't evaluate shell expressions to read a version.
 
 ## Git Templates
 
