@@ -1,4 +1,4 @@
-use std::{fs, io, path::Path, path::PathBuf};
+use std::{fs, io, ops::Range, path::Path, path::PathBuf};
 
 use regex::Regex;
 use thiserror::Error;
@@ -24,6 +24,11 @@ pub enum Error {
     #[error("PKGBUILD does not contain pkgver=")]
     MissingPkgver,
 
+    #[error(
+        "invalid pkgver {version:?}: expected a nonempty literal containing only ASCII letters, digits, '.', '_' or '+'"
+    )]
+    InvalidPkgver { version: String },
+
     #[error("PKGBUILD does not contain pkgrel=")]
     MissingPkgrel,
 
@@ -37,7 +42,7 @@ pub enum Error {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pkgbuild {
     contents: String,
-    pkgver: String,
+    pkgver: Range<usize>,
 }
 
 impl Pkgbuild {
@@ -55,19 +60,13 @@ impl Pkgbuild {
     }
 
     pub fn pkgver(&self) -> &str {
-        &self.pkgver
+        &self.contents[self.pkgver.clone()]
     }
 
     pub fn with_version(&self, version: &str, reset_pkgrel: bool) -> Result<String> {
-        let pkgver_re = Regex::new(r"(?m)^pkgver=.*$").map_err(|source| Error::Regex { source })?;
-        if !pkgver_re.is_match(&self.contents) {
-            return Err(Error::MissingPkgver);
-        }
-
-        let pkgver_replacement = format!("pkgver={version}");
-        let mut updated = pkgver_re
-            .replace(&self.contents, pkgver_replacement.as_str())
-            .to_string();
+        validate_pkgver(version)?;
+        let mut updated = self.contents.clone();
+        updated.replace_range(self.pkgver.clone(), version);
 
         if reset_pkgrel {
             let pkgrel_re =
@@ -84,17 +83,46 @@ impl Pkgbuild {
     pub fn write_updated(path: &Path, version: &str, reset_pkgrel: bool) -> Result<()> {
         let pkgbuild = Self::read(path)?;
         let updated = pkgbuild.with_version(version, reset_pkgrel)?;
-        fs::write(path, updated).map_err(|source| Error::Write {
+        Self::write(path, &updated)
+    }
+
+    pub(crate) fn write(path: &Path, contents: &str) -> Result<()> {
+        fs::write(path, contents).map_err(|source| Error::Write {
             path: path.to_owned(),
             source,
         })
     }
 }
 
-fn current_pkgver(contents: &str) -> Result<String> {
-    let re = Regex::new(r"(?m)^pkgver=(?P<value>.+)$").map_err(|source| Error::Regex { source })?;
+// PKGBUILD is shell code. Only accept literal versions safe to write unquoted.
+pub(crate) fn validate_pkgver(version: &str) -> Result<()> {
+    if version.is_empty()
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+'))
+    {
+        return Err(Error::InvalidPkgver {
+            version: version.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn current_pkgver(contents: &str) -> Result<Range<usize>> {
+    let re = Regex::new(r"(?m)^pkgver=(?P<value>.*?)(?:[ \t]+#.*)?[ \t]*\r?$")
+        .map_err(|source| Error::Regex { source })?;
     let captures = re.captures(contents).ok_or(Error::MissingPkgver)?;
-    Ok(captures["value"].trim().to_owned())
+    let mut range = captures.name("value").unwrap().range();
+    let raw = &contents[range.clone()];
+    if let Some(quote @ ('\'' | '"')) = raw.chars().next()
+        && raw.len() >= 2
+        && raw.ends_with(quote)
+    {
+        range.start += 1;
+        range.end -= 1;
+    }
+    validate_pkgver(&contents[range.clone()])?;
+    Ok(range)
 }
 
 #[cfg(test)]
@@ -119,6 +147,49 @@ pkgrel=7
             pkgbuild.with_version("1.2.3", true).unwrap(),
             "pkgname=demo\npkgver=1.2.3\npkgrel=1\n"
         );
+    }
+
+    #[test]
+    fn compares_literal_versions_without_quotes_or_comments() {
+        for quote in ["'", "\"", ""] {
+            let original = format!("pkgver={quote}1.2{quote}  # stable\n");
+            let pkgbuild = Pkgbuild::parse(original.clone()).unwrap();
+            assert_eq!(pkgbuild.pkgver(), "1.2");
+            assert_eq!(
+                pkgbuild.with_version("2.0_rc1+build", false).unwrap(),
+                original.replace("1.2", "2.0_rc1+build")
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_or_nonliteral_pkgver() {
+        let pkgbuild = Pkgbuild::parse("pkgver=1\n".to_owned()).unwrap();
+        for version in [
+            "",
+            "1 2",
+            "1/2",
+            "1:2",
+            "1-2",
+            "1\n2",
+            "é",
+            "$value",
+            "$(date)",
+            "{unknown}",
+            "1;2",
+        ] {
+            assert!(
+                matches!(
+                    pkgbuild.with_version(version, false),
+                    Err(Error::InvalidPkgver { .. })
+                ),
+                "{version:?}"
+            );
+        }
+        assert!(matches!(
+            Pkgbuild::parse("pkgver=$base\n".to_owned()),
+            Err(Error::InvalidPkgver { .. })
+        ));
     }
 
     #[test]

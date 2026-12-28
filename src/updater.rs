@@ -1,6 +1,9 @@
 use std::{
+    cmp::Ordering,
+    collections::VecDeque,
     fs, io,
     path::{Path, PathBuf},
+    thread,
 };
 
 use thiserror::Error;
@@ -9,7 +12,7 @@ use tracing::{info, warn};
 use crate::{
     arch,
     config::{Config, PackageConfig},
-    pkgbuild::Pkgbuild,
+    pkgbuild::{Pkgbuild, validate_pkgver},
     sources::SourceClient,
 };
 
@@ -41,12 +44,30 @@ pub enum Error {
     #[error("PKGBUILD does not exist: {path}")]
     MissingPkgbuildFile { path: PathBuf },
 
+    #[error("failed to back up package files in {dir}")]
+    Backup {
+        dir: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("rollback failed: {error}; remaining backups kept in {backup}")]
+    Rollback {
+        backup: PathBuf,
+        error: io::Error,
+        #[source]
+        source: Box<Error>,
+    },
+
     #[error("failed to write changed packages to {path}")]
     WriteChangedPackages {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
+
+    #[error("failed package updates: {count}")]
+    PackageFailures { count: usize },
 
     #[error("[{package}] update failed")]
     PackageUpdate {
@@ -94,6 +115,13 @@ pub struct ChangedPackage {
 }
 
 pub fn run(options: RunOptions) -> Result<UpdateSummary> {
+    run_with_error_handler(options, Err)
+}
+
+pub(crate) fn run_with_error_handler(
+    options: RunOptions,
+    on_package_error: impl FnMut(Error) -> Result<()>,
+) -> Result<UpdateSummary> {
     let config = Config::from_path(&options.config_path)?;
 
     if options.dry_run {
@@ -102,21 +130,25 @@ pub fn run(options: RunOptions) -> Result<UpdateSummary> {
 
     let packages = selected_packages(&config, options.package_filter.as_deref())?;
     let source_client = SourceClient::new()?;
-    let mut outcomes = Vec::new();
+    let (outcomes, failed) = update_packages(
+        packages,
+        options.dry_run,
+        |package| check_version(package, &source_client),
+        on_package_error,
+    )?;
 
-    for package in packages {
-        let outcome = update_package(package, &source_client, options.dry_run)
-            .map_err(|source| Error::package_update(package.name.clone(), source))?;
-        outcomes.push(outcome);
-    }
-
-    print_summary(&outcomes, options.dry_run);
     let summary = UpdateSummary::from_outcomes(&outcomes);
+    if failed == 0 || !summary.changed_packages.is_empty() {
+        print_summary(&outcomes, options.dry_run);
+    }
 
     if let Some(path) = &options.changed_packages_out {
         summary.write_changed_packages(path)?;
     }
 
+    if failed > 0 {
+        return Err(Error::PackageFailures { count: failed });
+    }
     Ok(summary)
 }
 
@@ -147,11 +179,40 @@ fn selected_packages<'a>(
     Ok(packages)
 }
 
-fn update_package(
-    package: &PackageConfig,
-    source_client: &SourceClient,
+fn update_packages(
+    packages: Vec<&PackageConfig>,
     dry_run: bool,
-) -> Result<PackageOutcome> {
+    check: impl Fn(&PackageConfig) -> Result<String> + Sync,
+    mut on_package_error: impl FnMut(Error) -> Result<()>,
+) -> Result<(Vec<PackageOutcome>, usize)> {
+    const MAX_CHECKS: usize = 4;
+    thread::scope(|scope| {
+        let mut checks = packages.into_iter().map(|package| {
+            let job = scope.spawn(|| check(package));
+            (package, job)
+        });
+        // Start a bounded window of lookups, then consume it in config order.
+        let mut pending: VecDeque<_> = checks.by_ref().take(MAX_CHECKS).collect();
+        let mut outcomes = Vec::new();
+        let mut failed = 0;
+        while let Some((package, job)) = pending.pop_front() {
+            let version = job.join().expect("upstream version check panicked");
+            match version.and_then(|version| update_package(package, version, dry_run)) {
+                Ok(outcome) => outcomes.push(outcome),
+                Err(source) => {
+                    on_package_error(Error::package_update(&package.name, source))?;
+                    failed += 1;
+                }
+            }
+            if let Some(next) = checks.next() {
+                pending.push_back(next);
+            }
+        }
+        Ok((outcomes, failed))
+    })
+}
+
+fn check_version(package: &PackageConfig, source_client: &SourceClient) -> Result<String> {
     let package_dir = Path::new(&package.path);
     if !package_dir.is_dir() {
         return Err(Error::MissingPackageDir {
@@ -166,12 +227,35 @@ fn update_package(
         });
     }
 
+    let new_version = source_client.latest_version(package)?;
+    validate_pkgver(&new_version)?;
+    Ok(new_version)
+}
+
+fn update_package(
+    package: &PackageConfig,
+    new_version: String,
+    dry_run: bool,
+) -> Result<PackageOutcome> {
+    let package_dir = Path::new(&package.path);
+    let pkgbuild_path = package_dir.join("PKGBUILD");
     let pkgbuild = Pkgbuild::read(&pkgbuild_path)?;
     let old_version = pkgbuild.pkgver().to_owned();
-    let new_version = source_client.latest_version(package)?;
+    let ordering = if new_version == old_version {
+        Ordering::Equal
+    } else {
+        arch::compare_versions(&new_version, &old_version)?
+    };
 
-    if old_version == new_version {
-        info!("[{}] already up to date ({old_version})", package.name);
+    if ordering != Ordering::Greater {
+        if ordering == Ordering::Less {
+            warn!(
+                "[{}] skipping downgrade from {old_version} to {new_version}",
+                package.name
+            );
+        } else {
+            info!("[{}] already up to date ({old_version})", package.name);
+        }
         return Ok(PackageOutcome {
             name: package.name.clone(),
             old_version,
@@ -180,6 +264,7 @@ fn update_package(
         });
     }
 
+    let updated = pkgbuild.with_version(&new_version, package.reset_pkgrel)?;
     if dry_run {
         info!(
             "[{}] would update PKGBUILD from {} to {}",
@@ -193,8 +278,11 @@ fn update_package(
             "[{}] updating PKGBUILD from {} to {}",
             package.name, old_version, new_version
         );
-        Pkgbuild::write_updated(&pkgbuild_path, &new_version, package.reset_pkgrel)?;
-        arch::regenerate(package_dir)?;
+        with_rollback(package_dir, || {
+            Pkgbuild::write(&pkgbuild_path, &updated)?;
+            arch::regenerate(package_dir)?;
+            Ok(())
+        })?;
     }
 
     Ok(PackageOutcome {
@@ -203,6 +291,58 @@ fn update_package(
         new_version,
         changed: true,
     })
+}
+
+fn backup_files(dir: &Path) -> io::Result<(tempfile::TempDir, bool)> {
+    // Keep copies on the same filesystem so restoration only needs a rename.
+    let backup = tempfile::tempdir_in(dir)?;
+    for name in ["PKGBUILD", ".SRCINFO"] {
+        let path = dir.join(name);
+        let metadata = match path.symlink_metadata() {
+            Err(e) if name == ".SRCINFO" && e.kind() == io::ErrorKind::NotFound => {
+                return Ok((backup, false));
+            }
+            result => result?,
+        };
+        if !metadata.is_file() {
+            return Err(io::Error::other(format!(
+                "{} is not a regular file",
+                path.display()
+            )));
+        }
+        fs::copy(path, backup.path().join(name))?;
+    }
+    Ok((backup, true))
+}
+
+fn with_rollback(dir: &Path, update: impl FnOnce() -> Result<()>) -> Result<()> {
+    let (backup, had_srcinfo) = backup_files(dir).map_err(|source| Error::Backup {
+        dir: dir.to_owned(),
+        source,
+    })?;
+    let Err(source) = update() else {
+        return Ok(());
+    };
+
+    // Attempt both restorations even if one fails.
+    let pkgbuild = fs::rename(backup.path().join("PKGBUILD"), dir.join("PKGBUILD"));
+    let srcinfo = dir.join(".SRCINFO");
+    let metadata = if had_srcinfo {
+        fs::rename(backup.path().join(".SRCINFO"), srcinfo)
+    } else {
+        match fs::remove_file(srcinfo) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    };
+    if let Err(error) = pkgbuild.and(metadata) {
+        return Err(Error::Rollback {
+            backup: backup.keep(),
+            error,
+            source: Box::new(source),
+        });
+    }
+    Err(source)
 }
 
 fn print_summary(outcomes: &[PackageOutcome], dry_run: bool) {
@@ -214,7 +354,7 @@ fn print_summary(outcomes: &[PackageOutcome], dry_run: bool) {
     }
 
     if dry_run {
-        warn!("Dry run: no files were changed.");
+        warn!("Dry run: no package files were changed.");
         info!("Planned package updates:");
     } else {
         info!("Updated packages:");
@@ -263,9 +403,59 @@ impl UpdateSummary {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, fs};
+    use std::{
+        env, fs,
+        sync::{Mutex, mpsc},
+        time::Duration,
+    };
 
     use super::*;
+
+    #[test]
+    fn overlaps_four_checks_but_stops_scheduling_on_first_error() {
+        let first: PackageConfig = toml::from_str(
+            r#"
+            name = "first"
+            path = "first"
+            source = "npm"
+            npm_package = "demo"
+            "#,
+        )
+        .unwrap();
+        let later = PackageConfig {
+            name: "later".into(),
+            ..first.clone()
+        };
+        let packages = vec![&first, &later, &later, &later, &later, &later];
+        let (started, events) = mpsc::channel();
+        let events = Mutex::new(events);
+
+        let result = update_packages(
+            packages,
+            true,
+            |package| {
+                if package.name == "first" {
+                    // The first check cannot finish until the other three have started.
+                    for _ in 0..3 {
+                        events
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                    }
+                } else {
+                    started.send(()).unwrap();
+                }
+                Err(Error::MissingPackageDir {
+                    path: package.path.clone().into(),
+                })
+            },
+            Err,
+        );
+
+        assert!(matches!(result, Err(Error::PackageUpdate { package, .. }) if package == "first"));
+        assert!(events.into_inner().unwrap().try_recv().is_err());
+    }
 
     #[test]
     fn writes_changed_packages_with_new_versions() {

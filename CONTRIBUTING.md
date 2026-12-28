@@ -5,12 +5,17 @@ to review.
 
 ## Before Opening a Pull Request
 
-Run these checks locally:
+[CI](.github/workflows/ci.yml) runs these checks on every pull request.
+To run them locally, use stable Rust with `rustfmt` and `clippy` installed:
 
 ```bash
 cargo fmt --check
-cargo test
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```
+
+The tests use Git and local fixtures. You don't need Arch packaging tools
+or a GitHub token to run them.
 
 If you add a new source type, verify it locally against a real package
 directory. See

@@ -22,12 +22,20 @@ pub fn cli_main() -> updater::Result<()> {
         }
         Command::Update(args) => {
             telemetry::init_tracing(env!("CARGO_PKG_NAME"), "info");
-            run(RunOptions {
+            let options = RunOptions {
                 config_path: args.config,
                 package_filter: args.package,
                 dry_run: args.dry_run,
                 changed_packages_out: args.changed_packages_out,
-            })?;
+            };
+            if args.keep_going {
+                updater::run_with_error_handler(options, |error| {
+                    eprintln!("Error: {:#}", anyhow::Error::new(error));
+                    Ok(())
+                })?;
+            } else {
+                run(options)?;
+            }
             Ok(())
         }
     }

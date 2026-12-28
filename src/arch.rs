@@ -1,4 +1,5 @@
 use std::{
+    cmp::Ordering,
     fs, io,
     path::Path,
     path::PathBuf,
@@ -11,6 +12,15 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("failed to run vercmp (provided by pacman)")]
+    RunVercmp(#[source] io::Error),
+
+    #[error("vercmp failed with status {status}")]
+    VercmpFailed { status: ExitStatus },
+
+    #[error("unexpected output from vercmp: {output:?}")]
+    InvalidVercmpOutput { output: String },
+
     #[error("failed to run makepkg in {dir}")]
     RunMakepkg {
         dir: PathBuf,
@@ -57,7 +67,29 @@ pub enum Error {
 pub fn verify_tools() -> Result<()> {
     require_command("updpkgsums")?;
     require_command("makepkg")?;
+    require_command("vercmp")?;
     Ok(())
+}
+
+pub(crate) fn compare_versions(new: &str, current: &str) -> Result<Ordering> {
+    let output = Command::new("vercmp")
+        .args([new, current])
+        .output()
+        .map_err(Error::RunVercmp)?;
+    if !output.status.success() {
+        return Err(Error::VercmpFailed {
+            status: output.status,
+        });
+    }
+
+    let value = String::from_utf8_lossy(&output.stdout);
+    value
+        .trim()
+        .parse::<i32>()
+        .map(|n| n.cmp(&0))
+        .map_err(|_| Error::InvalidVercmpOutput {
+            output: value.into_owned(),
+        })
 }
 
 pub fn regenerate(package_dir: &Path) -> Result<()> {
