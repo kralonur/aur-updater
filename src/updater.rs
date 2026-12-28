@@ -64,6 +64,9 @@ pub enum Error {
         source: io::Error,
     },
 
+    #[error("failed package updates: {count}")]
+    PackageFailures { count: usize },
+
     #[error("[{package}] update failed")]
     PackageUpdate {
         package: String,
@@ -110,6 +113,13 @@ pub struct ChangedPackage {
 }
 
 pub fn run(options: RunOptions) -> Result<UpdateSummary> {
+    run_with_error_handler(options, Err)
+}
+
+pub(crate) fn run_with_error_handler(
+    options: RunOptions,
+    mut on_package_error: impl FnMut(Error) -> Result<()>,
+) -> Result<UpdateSummary> {
     let config = Config::from_path(&options.config_path)?;
 
     if options.dry_run {
@@ -119,20 +129,30 @@ pub fn run(options: RunOptions) -> Result<UpdateSummary> {
     let packages = selected_packages(&config, options.package_filter.as_deref())?;
     let source_client = SourceClient::new()?;
     let mut outcomes = Vec::new();
+    let mut failed = 0;
 
     for package in packages {
-        let outcome = update_package(package, &source_client, options.dry_run)
-            .map_err(|source| Error::package_update(package.name.clone(), source))?;
-        outcomes.push(outcome);
+        match update_package(package, &source_client, options.dry_run) {
+            Ok(outcome) => outcomes.push(outcome),
+            Err(source) => {
+                on_package_error(Error::package_update(&package.name, source))?;
+                failed += 1;
+            }
+        }
     }
 
-    print_summary(&outcomes, options.dry_run);
     let summary = UpdateSummary::from_outcomes(&outcomes);
+    if failed == 0 || !summary.changed_packages.is_empty() {
+        print_summary(&outcomes, options.dry_run);
+    }
 
     if let Some(path) = &options.changed_packages_out {
         summary.write_changed_packages(path)?;
     }
 
+    if failed > 0 {
+        return Err(Error::PackageFailures { count: failed });
+    }
     Ok(summary)
 }
 
@@ -299,7 +319,7 @@ fn print_summary(outcomes: &[PackageOutcome], dry_run: bool) {
     }
 
     if dry_run {
-        warn!("Dry run: no files were changed.");
+        warn!("Dry run: no package files were changed.");
         info!("Planned package updates:");
     } else {
         info!("Updated packages:");

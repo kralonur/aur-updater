@@ -18,10 +18,13 @@ update workflow, and AUR synchronization setup.
 # Update every enabled package in the config.
 aur-updater update --config packages.toml
 
+# Try every package and save successful changes, even if another package fails.
+aur-updater update --config packages.toml --keep-going --changed-packages-out changes.tsv
+
 # Update only one package.
 aur-updater update --config packages.toml --package your-package
 
-# Check versions and tools without editing files.
+# Check versions and tools without editing package files.
 aur-updater update --config packages.toml --dry-run
 ```
 
@@ -31,10 +34,19 @@ Run it from an environment with Arch packaging tools available:
 pacman -Syu --noconfirm --needed base-devel git pacman-contrib npm
 ```
 
-`--dry-run` checks versions and required tools, but does not edit files.
+`--dry-run` checks versions and required tools without editing package files.
+If you specify `--changed-packages-out changes.tsv`, it still writes the list
+of planned updates (one package name and new version per line, tab-separated).
 
 `GITHUB_TOKEN` env variable is optional. When set, it is used only for `github_release`
 requests to raise GitHub API rate limits.
+
+By default, the first package error stops the run before the report is written.
+With `--keep-going`, the updater prints each package error to stderr, tries the
+remaining selected packages, then exits nonzero if any failed. The report lists
+only successful changes (or planned changes with `--dry-run`) and is empty if
+none succeeded. Configuration errors and failed tool preflight checks still
+stop the run immediately.
 
 ## Update safety
 

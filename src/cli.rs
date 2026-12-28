@@ -31,14 +31,19 @@ pub struct UpdateArgs {
     #[arg(short, long, value_name = "NAME")]
     pub package: Option<String>,
 
-    /// Check versions and tools without changing files
+    /// Check versions and tools without changing package files
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Continue after package errors, but exit nonzero if any package failed
+    #[arg(long)]
+    pub keep_going: bool,
 
     /// Write changed packages, one per line, to this file
     ///
     /// Each line is tab-separated as: package name, new version.
     /// In dry-run mode, writes packages that would change.
+    /// With --keep-going, writes successful changes even if other packages fail.
     #[arg(long, value_name = "PATH")]
     pub changed_packages_out: Option<PathBuf>,
 }

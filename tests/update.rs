@@ -82,6 +82,21 @@ esac"#,
     tmp
 }
 
+fn with_other_packages(names: &[&str]) -> TempDir {
+    let tmp = fixture("1.10");
+    let dir = tmp.path();
+    let demo = read(dir, "packages.toml");
+    let mut config = demo.clone();
+    for name in names {
+        config.push_str(&demo.replace("demo", name));
+        let package = dir.join(name);
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join("PKGBUILD"), ORIGINAL.replace("demo", name)).unwrap();
+    }
+    fs::write(dir.join("packages.toml"), config).unwrap();
+    tmp
+}
+
 fn update_command(dir: &Path) -> Command {
     let path = env::var_os("PATH").unwrap();
     let paths = std::iter::once(dir.join("bin")).chain(env::split_paths(&path));
@@ -104,6 +119,61 @@ fn update(dir: &Path, dry_run: bool) -> Output {
         cmd.arg("--dry-run");
     }
     cmd.output().unwrap()
+}
+
+#[test]
+fn only_keep_going_continues_after_a_failed_update() {
+    let tmp = with_other_packages(&["next"]);
+    let dir = tmp.path();
+    fs::write(dir.join("demo/fail"), "").unwrap();
+    tool(
+        dir,
+        "makepkg",
+        "if [ -f fail ]; then exit 1; fi\necho 'new metadata'",
+    );
+
+    let before = read(dir, "next/PKGBUILD");
+    assert!(!update(dir, false).status.success());
+    assert_eq!(read(dir, "next/PKGBUILD"), before);
+    assert!(!dir.join("changes.tsv").exists());
+
+    let result = update_command(dir).arg("--keep-going").output().unwrap();
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("[demo] update failed"));
+    assert!(stderr.contains("makepkg --printsrcinfo failed"));
+    assert_eq!(read(dir, "demo/PKGBUILD"), ORIGINAL);
+    assert_eq!(read(dir, "demo/.SRCINFO"), "old metadata\n");
+    assert!(read(dir, "next/PKGBUILD").contains("pkgver=1.10\n"));
+    assert_eq!(read(dir, "changes.tsv"), "next\t1.10\n");
+}
+
+#[test]
+fn keep_going_dry_run_reports_plans_and_all_failures() {
+    let tmp = with_other_packages(&["next"]);
+    let dir = tmp.path();
+    let preview = || {
+        update_command(dir)
+            .args(["--dry-run", "--keep-going"])
+            .output()
+            .unwrap()
+    };
+    assert!(preview().status.success());
+    assert_eq!(read(dir, "changes.tsv"), "demo\t1.10\nnext\t1.10\n");
+
+    fs::remove_file(dir.join("demo/PKGBUILD")).unwrap();
+    assert!(!preview().status.success());
+    assert_eq!(read(dir, "changes.tsv"), "next\t1.10\n");
+    assert_eq!(read(dir, "next/PKGBUILD"), ORIGINAL.replace("demo", "next"));
+
+    fs::remove_file(dir.join("next/PKGBUILD")).unwrap();
+    let result = preview();
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("[demo] update failed"));
+    assert!(stderr.contains("[next] update failed"));
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("No updates were necessary"));
+    assert_eq!(read(dir, "changes.tsv"), "");
 }
 
 #[test]
