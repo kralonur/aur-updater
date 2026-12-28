@@ -1,12 +1,18 @@
 # aur-updater
 
-Keep AUR package recipes in sync with GitHub releases, Git branches and npm.
-Preview changes before updating `pkgver`, checksums and `.SRCINFO` together.
+Keep local AUR package recipes up to date. `aur-updater` edits `PKGBUILD`
+files without upgrading installed packages or publishing to the AUR.
 
 **[Install](#install)** · [Try a dry run](#usage) · [Configure packages](#config) · [Automate updates](#github-actions)
 
-`aur-updater` works on local copies of `PKGBUILD` files. It doesn't upgrade
-installed packages or publish to the AUR.
+## Main features
+
+- **Version checks:** Track GitHub releases, Git branches or npm and skip downgrades.
+- **Dry runs:** Preview version changes without editing package files.
+- **Recipe updates:** Bump `pkgver`, refresh checksums and regenerate `.SRCINFO`.
+- **Per-package rollback:** If an edit fails, the updater tries to restore that
+  package's `PKGBUILD` and `.SRCINFO`.
+- **Batch updates:** Process multiple recipes and export a tab-separated change report.
 
 ## Install
 
