@@ -1,231 +1,240 @@
 # aur-updater
 
-Rust CLI for updating AUR package directories.
+Keep AUR package recipes in sync with GitHub releases, Git branches and npm.
+Preview changes before updating `pkgver`, checksums and `.SRCINFO` together.
 
-It reads a TOML config, checks upstream versions, updates `pkgver` in each
-`PKGBUILD`, optionally resets `pkgrel=1`, then regenerates checksums and
-`.SRCINFO`.
+**[Install](#install)** · [Try a dry run](#usage) · [Configure packages](#config) · [Automate updates](#github-actions)
 
-## Real-World Example
+`aur-updater` works on local copies of `PKGBUILD` files. It doesn't upgrade
+installed packages or publish to the AUR.
 
-[kralonur/my-aur-packages](https://github.com/kralonur/my-aur-packages) uses
-this updater in production. It is the best place to see a real `packages.toml`,
-update workflow, and AUR synchronization setup.
+## Install
+
+On an up-to-date Arch Linux system, install the packaging tools and Git:
+
+```sh
+sudo pacman -S --needed base-devel git pacman-contrib
+```
+
+Download the [latest release](https://github.com/kralonur/aur-updater/releases/latest)
+for your architecture (`uname -m`):
+[x86_64](https://github.com/kralonur/aur-updater/releases/latest/download/aur-updater-x86_64-unknown-linux-musl)
+or [aarch64](https://github.com/kralonur/aur-updater/releases/latest/download/aur-updater-aarch64-unknown-linux-musl).
+From your download directory, run:
+
+```sh
+install -Dm755 "aur-updater-$(uname -m)-unknown-linux-musl" \
+  "$HOME/.local/bin/aur-updater"
+export PATH="$HOME/.local/bin:$PATH"
+aur-updater --version
+```
+
+Keep `~/.local/bin` on your `PATH` for future sessions. If you prefer to build
+from source, run `cargo install --locked --path .` from this repository with
+stable Rust installed.
 
 ## Usage
 
-```bash
-# Update every enabled package in the config.
-aur-updater update --config packages.toml
+### Preview one package
 
-# Try every package and save successful changes, even if another package fails.
-aur-updater update --config packages.toml --keep-going --changed-packages-out changes.tsv
+Try the [example package repository](https://github.com/kralonur/my-aur-packages).
+It already has a [`packages.toml`](https://github.com/kralonur/my-aur-packages/blob/main/packages.toml)
+and the package directories it references.
 
-# Update only one package.
-aur-updater update --config packages.toml --package your-package
-
-# Check versions and tools without editing package files.
-aur-updater update --config packages.toml --dry-run
+```sh
+git clone --depth 1 https://github.com/kralonur/my-aur-packages.git
+cd my-aur-packages
+aur-updater update --config packages.toml --package tlp-ui-rs --dry-run
 ```
 
-Run it from an environment with Arch packaging tools available:
+If the recipe is current, you'll see `No updates were necessary.` Otherwise,
+the summary shows the proposed version change. For example, with an older
+checkout (log prefixes omitted):
 
-```bash
-pacman -Syu --noconfirm --needed base-devel git pacman-contrib npm
+```text
+Dry run: no package files were changed.
+Planned package updates:
+  - tlp-ui-rs: 0.1.0 -> 0.2.0
 ```
 
-`--dry-run` checks versions and required tools without editing package files.
-If you specify `--changed-packages-out changes.tsv`, it still writes the list
-of planned updates (one package name and new version per line, tab-separated).
+A dry run checks upstream versions and looks for `vercmp`, `updpkgsums` and
+`makepkg` on your `PATH`. Git lookups still clone the upstream repository.
+A preview doesn't regenerate checksums or test the build.
 
-`GITHUB_TOKEN` env variable is optional. When set, it is used only for `github_release`
-requests to raise GitHub API rate limits.
+### Apply and review
 
-The updater checks up to four upstream versions at once, including during dry
-runs. It still edits packages one at a time and reports changes in config order.
+> [!IMPORTANT]
+> Arch packaging tools execute shell code from `PKGBUILD`. Review the recipe
+> and its sources first. Fresh checksums alone don't prove a download is
+> trustworthy. Run as a regular user, not root.
 
-By default, the first package error stops the run before the report is written.
-Checks already in progress finish, but no later package is edited.
-With `--keep-going`, the updater prints each package error to stderr, tries the
-remaining selected packages, then exits nonzero if any failed. The report lists
-only successful changes (or planned changes with `--dry-run`) and is empty if
-none succeeded. Configuration errors and failed tool preflight checks still
-stop the run immediately.
+Remove `--dry-run` to update the selected package, then inspect the diff:
+
+```sh
+aur-updater update --config packages.toml --package tlp-ui-rs
+git -C tlp-ui-rs diff -- PKGBUILD .SRCINFO
+```
+
+- **Building locally?** After reviewing the changes, run
+  `(cd tlp-ui-rs && makepkg -si)` to build and install the package.
+- **Maintaining a package?** Test the build, then commit `PKGBUILD` and
+  `.SRCINFO` in your own package repository and push when ready.
 
 ## Update safety
 
-- Only strictly newer versions are applied. The updater uses Arch's `vercmp`
-  (from `pacman`), warns about downgrades, and skips equivalent versions
-  without resetting `pkgrel`. Skipped packages are omitted from the report.
-- If writing the package or running `updpkgsums` or `makepkg` fails, the
-  updater restores that package's `PKGBUILD` and `.SRCINFO`. Earlier
-  successful updates remain in place. If restoration fails, the error tells
-  you where to find the remaining backups.
-- These files must be regular files, not symlinks. A missing `.SRCINFO` is
-  fine. Rollback doesn't cover downloads, other files, or process termination.
+Only strictly newer versions are applied. The updater uses Arch's `vercmp`
+to compare versions, warns on downgrades and skips equivalent versions
+without resetting `pkgrel`.
 
-## Local Users
+For each newer version, the updater takes one of these paths:
 
-Use this flow when an AUR package is stale and you want to build a newer version
-locally without maintaining or publishing anything.
-
-```bash
-mkdir -p ~/tmp/aur-update
-cd ~/tmp/aur-update
-
-git clone https://aur.archlinux.org/your-package.git
+```mermaid
+flowchart TD
+    mode{"Dry run?"}
+    mode -->|Yes| plan["Show plan"]
+    mode -->|No| backup["Back up files"]
+    backup --> edit["Update files"]
+    edit -->|Success| keep["Keep edits"]
+    edit -->|Error| restore["Try rollback"]
 ```
 
-Create `packages.toml` next to the cloned package:
+Before editing, the updater backs up `PKGBUILD` and any existing `.SRCINFO`.
+Both must be regular files, not symlinks. It writes the new version, runs
+`updpkgsums` and regenerates `.SRCINFO` with `makepkg --printsrcinfo`.
 
-```toml
-[[package]]
-name = "your-package"
-path = "your-package"
-source = "github_release"
-repo = "owner/project"
-strip_prefixes = ["v"]
-exclude_tags = ["nightly", "preview"]
-reset_pkgrel = true
+If a write or either command fails, the updater tries to restore those two
+files **for that package only**. Earlier successful updates stay in place.
+If restoration fails, the error points to the remaining backups. Rollback
+doesn't cover downloads, other files or an interrupted process.
+
+## Update multiple packages
+
+Omit `--package` to select all enabled entries. Up to four upstream checks
+run at once. Edits and reports follow the order in `packages.toml`.
+
+```sh
+aur-updater update --config packages.toml \
+  --keep-going --changed-packages-out changes.tsv
 ```
 
-Check what would change:
+| On a package error | Default | With `--keep-going` |
+| --- | --- | --- |
+| Remaining packages | Finish pending checks, stop editing | Continue to the next package |
+| Requested report | Not written; an old file may remain | Successful changes only, or an empty file |
+| Exit status | Nonzero | Nonzero after processing the rest |
 
-```bash
-aur-updater update --config packages.toml --dry-run
-```
+`--changed-packages-out` writes one package name and new version per line,
+separated by a tab. Skipped packages are omitted. With `--dry-run`, the file
+is still written but lists **planned** changes. Use a separate output path:
+the report replaces any existing file at that path.
 
-Apply the update:
-
-```bash
-aur-updater update --config packages.toml
-```
-
-Then build and install the package locally:
-
-```bash
-cd your-package
-makepkg -si
-```
-
-`aur-updater` already runs `updpkgsums` and regenerates `.SRCINFO`; you do not
-need to run `makepkg --printsrcinfo` yourself unless you make additional manual
-PKGBUILD edits.
-
-## Local Maintainers
-
-If you maintain the AUR package, use the same local flow, then review, commit,
-and push the package repository:
-
-```bash
-git -C your-package diff
-git -C your-package add PKGBUILD .SRCINFO
-git -C your-package commit -m "Update to 1.2.3"
-git -C your-package push
-```
-
-## GitHub Actions
-
-For a complete automation example, see the
-[update workflow](https://github.com/kralonur/my-aur-packages/blob/main/.github/workflows/update.yml)
-in [kralonur/my-aur-packages](https://github.com/kralonur/my-aur-packages).
-
-Copy it into your maintenance repository, then adjust `CONFIG_PATH` and the
-`push.paths` entries to match your package layout.
-
-Minimal workflow step:
-
-```yaml
-- name: Run updater
-  env:
-    # Optional: used only to raise GitHub API rate limits for github_release.
-    GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-  run: ./aur-updater update --config packages.toml
-```
+With `--keep-going`, each package error goes to standard error. Configuration
+errors and failed dry-run tool checks stop the entire run in either mode.
 
 ## Config
 
-Supported sources:
+For your own checkout, clone the AUR package in a fresh working directory:
 
-- `github_release`: first matching release in GitHub's list, skipping drafts,
-  prereleases, and tags containing any `exclude_tags` substring. The updater
-  requests additional pages only until it finds a match or runs out of releases.
-- `npm`: npm registry `/latest`
-- `git`: clone a branch and compute a VCS-style version
+```sh
+git clone https://aur.archlinux.org/tlp-ui-rs.git
+```
 
-Example:
+Create `packages.toml` **next to** the cloned directory. Relative paths are
+resolved from the directory where you run `aur-updater`, not from the config
+file's location.
 
 ```toml
 [[package]]
-name = "your-package"
-path = "aur/your-package"
+name = "tlp-ui-rs"
+path = "tlp-ui-rs"
 source = "github_release"
-repo = "owner/project"
+repo = "kralonur/tlp-ui-rs"
 strip_prefixes = ["v"]
 exclude_tags = ["nightly", "preview"]
 reset_pkgrel = true
+```
 
+Run `aur-updater update --config packages.toml --dry-run` from the directory
+containing `packages.toml`.
+
+Add one `[[package]]` per recipe. Use `name` with `--package` and set
+`enabled = false` to skip an entry. By default entries are enabled and
+`pkgrel` is unchanged. Set `reset_pkgrel = true` to reset it to 1 on update.
+
+### Version sources
+
+- **GitHub releases:** Use the first matching release in GitHub's list.
+  The updater skips drafts, prereleases and tags containing any `exclude_tags`
+  substring, fetching more pages as needed. An optional `GITHUB_TOKEN` raises
+  the API rate limit for these requests.
+- **npm:** Read the registry's `latest` version directly. The npm CLI isn't
+  needed for the lookup.
+- **Git:** Clone the configured branch, or the default branch if omitted,
+  and derive the version from its history.
+
+The following examples assume you have the corresponding package directories:
+
+```toml
 [[package]]
-name = "your-npm-package"
-path = "aur/your-npm-package"
+name = "prettier"
+path = "prettier"
 source = "npm"
-npm_package = "@scope/package"
-reset_pkgrel = true
+npm_package = "prettier"
 
 [[package]]
-name = "your-package-git"
-path = "aur/your-package-git"
+name = "tlp-ui-rs-git"
+path = "tlp-ui-rs-git"
 source = "git"
-git_url = "https://example.com/owner/project.git"
+git_url = "https://github.com/kralonur/tlp-ui-rs.git"
 branch = "main"
 version_template = "r{rev}.{sha7}"
-reset_pkgrel = true
 ```
 
-Version normalization strips configured prefixes and replaces `-` with `_` for
-Arch `pkgver` compatibility. Both the resulting version and the existing
-`pkgver` must be nonempty literals containing only ASCII letters, digits,
-`.`, `_` or `+`. Simple single or double quotes around the existing value
-are supported. The updater doesn't evaluate shell expressions to read a version.
+The updater strips configured prefixes in order and replaces `-` with `_`.
+Both the resulting version and the current `pkgver` must be nonempty literals
+containing only ASCII letters, digits, `.`, `_` or `+`. Simple quotes and
+trailing comments on `pkgver` are preserved. The updater doesn't evaluate
+shell expressions to read the version.
 
-## Git Templates
+### Git templates
 
-For `source = "git"`, the default template is:
-
-```toml
-version_template = "r{rev}.{sha7}"
-```
-
-Available tokens:
-
-- `{rev}`: `git rev-list --count HEAD`
-- `{sha}`: full commit SHA
-- `{shaN}`: first `N` SHA characters, for example `{sha7}` or `{sha10}`
-- `{date}`: latest commit date as `YYYYMMDD`
-- `{base}`: configured `base_version`
-
-Examples:
+The default is `r{rev}.{sha7}`. For a date-based version, use
+`{date}.r{rev}.g{sha7}`. If you're switching from numbered releases, check
+the order with `vercmp`: `r28.18ea9e0` sorts below `0.13.0`. To keep the
+release number as a prefix, set both fields in the Git entry:
 
 ```toml
-version_template = "r{rev}.{sha7}"
-version_template = "{date}.r{rev}.g{sha7}"
-version_template = "{base}.r{rev}.g{sha10}"
 base_version = "0.13.0"
+version_template = "{base}.r{rev}.g{sha10}"
 ```
 
-The [release workflow](.github/workflows/release.yml) publishes Linux musl
-binaries for x86-64 and ARM64 with [reviewed release notes](release-notes/).
-See [Publishing a release](CONTRIBUTING.md#publishing-a-release) for the
-version, tag and correction process.
+| Token | Value |
+| --- | --- |
+| `{rev}` | Commit count from `git rev-list --count HEAD` |
+| `{sha}` | Full commit SHA |
+| `{shaN}` | First N characters, for example `{sha7}` |
+| `{date}` | Latest commit date as `YYYYMMDD` |
+| `{base}` | Value of `base_version`, which must be set to use this token |
+
+## GitHub Actions
+
+The [example workflow](https://github.com/kralonur/my-aur-packages/blob/main/.github/workflows/update.yml)
+downloads a pinned release, checks packages and handles AUR publishing
+separately. On an Arch runner with the tools and `aur-updater` on `PATH`,
+start with a preview:
+
+```yaml
+- name: Preview package updates
+  run: aur-updater update --config packages.toml --dry-run
+```
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for test requirements, commit message
-rules, and pull request guidelines.
+[Report an issue](https://github.com/kralonur/aur-updater/issues) ·
+[Run tests and contribute](CONTRIBUTING.md) ·
+[Publish a release](CONTRIBUTING.md#publishing-a-release) ·
+[Release notes](release-notes/)
 
 ## License
 
-Licensed under either of:
-
-- MIT license ([LICENSE-MIT](LICENSE-MIT))
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+Choose either [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE).
