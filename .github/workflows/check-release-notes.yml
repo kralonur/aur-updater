@@ -6,6 +6,7 @@ on:
       - 'Cargo.toml'
       - 'release-notes/*.md'
       - '.github/workflows/check-release-notes.yml'
+      - '.github/workflows/release-notes.yml'
       - '.github/workflows/release.yml'
   workflow_call:
 
@@ -31,16 +32,19 @@ jobs:
           from pathlib import Path
 
           manifest = tomllib.loads(Path("Cargo.toml").read_text())
-          expected = {f"v{manifest['package']['version']}"}
+          version = f"v{manifest['package']['version']}"
           tagged = os.environ["GITHUB_REF_TYPE"] == "tag"
-          if tagged:
-              tag = os.environ["GITHUB_REF_NAME"]
-              if tag not in expected:
-                  raise SystemExit(f"Tag {tag} does not match Cargo.toml: {sorted(expected)}")
-              expected = {tag}
+          if tagged and os.environ["GITHUB_REF_NAME"] != version:
+              raise SystemExit(f"Tag {os.environ['GITHUB_REF_NAME']} does not match Cargo.toml: {version}")
 
-          for tag in sorted(expected):
-              path = Path("release-notes", f"{tag}.md")
+          notes = Path("release-notes")
+          paths = {notes / f"{version}.md"}
+          if not tagged:
+              # PRs and the pre-sync check must cover corrections to older releases.
+              paths.update(notes.glob("*.md"))
+
+          for path in sorted(paths):
+              tag = path.stem
               if not path.is_file() or path.is_symlink():
                   raise SystemExit(f"Commit {path} with the version bump before tagging")
               body = path.read_text(encoding="utf-8").rstrip("\n")
